@@ -6,7 +6,7 @@
 
 - 通过 Tavily 获取近一周 AI 相关新闻。
 - 抓取 GitHub Trending，并补充仓库 stars、forks、topics、README 摘要等信息。
-- 支持多模型容错生成周报：智谱 GLM、Gemini、DeepSeek。
+- 支持三模型容错生成周报：DeepSeek 主模型、魔搭 ModelScope 和 NVIDIA 备用模型。
 - 将 Markdown 周报转换为 HTML 邮件并发送。
 - 支持 GitHub Actions 定时运行，也支持本地测试模式。
 
@@ -24,18 +24,35 @@
 需要在 GitHub 仓库的 `Settings -> Secrets and variables -> Actions` 中配置以下 Secrets：
 
 - `TAVILY_API_KEY`
-- `GEMINI_API_KEY`
 - `DEEPSEEK_API_KEY`
-- `ZHIPU_API_KEY`
+- `MODELSCOPE_API_KEY`
+- `NVIDIA_API_KEY`
 - `EMAIL_USER`
 - `EMAIL_PASS`
 - `EMAIL_TO`
 
-其中大模型 Key 至少配置一个即可。脚本会按以下顺序尝试调用：
+其中大模型 Key 至少配置一个即可。建议三个都配置，脚本会按以下顺序尝试调用：
 
-1. 智谱 GLM
-2. Gemini
-3. DeepSeek
+1. DeepSeek 官方 API，默认模型 `deepseek-flash`
+2. 魔搭 ModelScope 社区推理 API，默认模型 `Qwen/Qwen3.8-Flash-Next`
+3. NVIDIA Build 免费原型端点，默认模型 `openai/gpt-oss-20b`
+
+可通过 `DEEPSEEK_MODEL`、`MODELSCOPE_MODEL` 和 `NVIDIA_MODEL` 环境变量覆盖
+默认模型名，无需修改源码。魔搭 Token 可在魔搭社区账户中创建，并保存为
+GitHub Actions Secret `MODELSCOPE_API_KEY`；NVIDIA API Key 可在 NVIDIA Build
+模型页获取，并保存为 Secret `NVIDIA_API_KEY`。
+
+魔搭默认模型的页面带有“推理 API-Inference”标识，并且当前出现在官方推理 API
+模型列表中。免费调用受账户魔粒/额度限制，并不代表无限量使用。NVIDIA 备用模型
+采用约 3.6B 激活参数和低推理强度，兼顾 128K 上下文与响应速度；免费端点用于
+原型开发，也可能受速率和用量限制。
+
+官方配置参考：
+
+- [DeepSeek API：首次调用](https://api-docs.deepseek.com/)
+- [魔搭 Qwen3.8-Flash-Next 模型页](https://modelscope.cn/models/Qwen/Qwen3.8-Flash-Next)
+- [魔搭 API-Inference 文档](https://modelscope.cn/docs/model-service/API-Inference/intro)
+- [NVIDIA GPT-OSS 20B API 文档](https://docs.api.nvidia.com/nim/reference/openai-gpt-oss-20b)
 
 ### 本地运行
 

@@ -9,18 +9,33 @@ from email.mime.multipart import MIMEMultipart
 import markdown2
 import requests
 from bs4 import BeautifulSoup
-from google import genai
+from dotenv import load_dotenv
 from openai import OpenAI
 from tavily import TavilyClient
 
 # ================= 配置区 =================
+# 本地开发读取项目根目录的 .env；GitHub Actions 仍直接使用 Secrets 环境变量。
+load_dotenv()
+
 TEST_MODE = os.getenv("TEST_MODE", "False").lower() == "true"
 
 # API Keys
 TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
-ZHIPU_API_KEY = os.getenv("ZHIPU_API_KEY")
+MODELSCOPE_API_KEY = os.getenv("MODELSCOPE_API_KEY") or os.getenv("MODELSCOPE_TOKEN")
+NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY")
+
+# LLM 配置。模型名允许通过环境变量覆盖，升级模型时无需修改源码。
+DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL") or "deepseek-flash"
+MODELSCOPE_MODEL = (
+    os.getenv("MODELSCOPE_MODEL") or "Qwen/Qwen3.8-Flash-Next"
+)
+NVIDIA_MODEL = (
+    os.getenv("NVIDIA_MODEL") or "openai/gpt-oss-20b"
+)
+DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+MODELSCOPE_BASE_URL = "https://api-inference.modelscope.cn/v1"
+NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 
 
 # 邮件配置 (163邮箱)
@@ -552,80 +567,154 @@ def format_github_for_prompt(repos):
     return "\n\n".join(lines)
 
 
-# ================= LLM 调用（四级容错） =================
+# ================= LLM 调用（主备容错） =================
+
+LLM_SYSTEM_PROMPT = (
+    "你是一位资深 AI 科技主编。CRITICAL: 严格遵守红线规则——"
+    "禁止编造任何数据（星数、URL、命令）。输入中没有的信息写"
+    "「数据暂缺」或「详见仓库 README」。链接必须从输入「链接:」行原样复制。"
+)
+
+
+def _extract_chat_content(response, provider):
+    """提取并校验 OpenAI 兼容接口的文本响应。"""
+    choices = getattr(response, "choices", None) or []
+    if not choices:
+        raise RuntimeError(f"{provider} 未返回 choices")
+
+    choice = choices[0]
+    message = getattr(choice, "message", None)
+    content = getattr(message, "content", None) if message else None
+    text = content.strip() if isinstance(content, str) else ""
+    if not text:
+        finish_reason = getattr(choice, "finish_reason", None) or "unknown"
+        raise RuntimeError(
+            f"{provider} 返回空正文 (finish_reason={finish_reason})"
+        )
+    return text
+
+
+def _call_openai_compatible(
+    provider,
+    api_key,
+    base_url,
+    model,
+    prompt,
+    *,
+    temperature=0.1,
+    max_tokens=4096,
+    top_p=None,
+    presence_penalty=None,
+    extra_body=None,
+):
+    """调用 OpenAI 兼容接口，并把空响应视为失败。"""
+    client = OpenAI(
+        api_key=api_key,
+        base_url=base_url,
+        timeout=180.0,
+        max_retries=2,
+    )
+    request = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": LLM_SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": False,
+    }
+    if top_p is not None:
+        request["top_p"] = top_p
+    if presence_penalty is not None:
+        request["presence_penalty"] = presence_penalty
+    if extra_body:
+        request["extra_body"] = extra_body
+
+    response = client.chat.completions.create(**request)
+    return _extract_chat_content(response, provider)
+
 
 def _call_llm(prompt):
-    """三级 LLM 容错调用链：智谱 -> Gemini -> DeepSeek"""
+    """LLM 容错调用链：DeepSeek -> 魔搭 ModelScope -> NVIDIA。"""
     errors = []
 
-    # 级别 1: 智谱 GLM-4-Flash（免费）
-    if ZHIPU_API_KEY:
-        print("  [LLM] 尝试智谱 GLM-4-Flash（免费）...")
-        try:
-            client = OpenAI(
-                api_key=ZHIPU_API_KEY,
-                base_url="https://open.bigmodel.cn/api/paas/v4/",
-            )
-            response = client.chat.completions.create(
-                model="glm-4.7-flash",
-                messages=[
-                    {"role": "system", "content": '你是一位资深 AI 科技主编。CRITICAL: 严格遵守红线规则——禁止编造任何数据（星数、URL、命令）。输入中没有的信息写「数据暂缺」或「详见仓库 README」。链接必须从输入「链接:」行原样复制。'},
-                    {"role": "user", "content": prompt},
-                ],
-                temperature=0.1,  # 降低温度减少随机性
-                stream=False,
-            )
-            print("  [LLM] 智谱 GLM-4-Flash 调用成功!")
-            return response.choices[0].message.content
-        except Exception as e:
-            errors.append(f"[智谱 GLM-4-Flash] {e}")
-            print(f"  [LLM] 智谱失败: {e}")
-
-    # 级别 2: Gemini 3.0 Flash（免费额度）
-    if GEMINI_API_KEY:
-        print("  [LLM] 尝试 Gemini 3.0 Flash...")
-        try:
-            client = genai.Client(api_key=GEMINI_API_KEY)
-            system_prompt = 'CRITICAL: 严格遵守红线规则——禁止编造任何数据（星数、URL、命令）。输入中没有的信息写「数据暂缺」或「详见仓库 README」。链接必须从输入「链接:」行原样复制。'
-            full_prompt = f"{system_prompt}\n\n{prompt}"
-            response = client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=full_prompt,
-            )
-            print("  [LLM] Gemini 调用成功!")
-            return response.text
-        except Exception as e:
-            errors.append(f"[Gemini] {e}")
-            print(f"  [LLM] Gemini 失败: {e}")
-
-    # 级别 3: DeepSeek（兜底）
+    # 主模型：DeepSeek 官方 API
     if DEEPSEEK_API_KEY:
-        print("  [LLM] 尝试 DeepSeek（兜底）...")
+        print(f"  [LLM] 尝试 DeepSeek ({DEEPSEEK_MODEL})...")
         try:
-            client = OpenAI(
-                api_key=DEEPSEEK_API_KEY,
-                base_url="https://api.deepseek.com",
+            text = _call_openai_compatible(
+                "DeepSeek",
+                DEEPSEEK_API_KEY,
+                DEEPSEEK_BASE_URL,
+                DEEPSEEK_MODEL,
+                prompt,
+                # 周报整理不需要长推理，关闭 thinking 可降低延迟和消耗。
+                extra_body={"thinking": {"type": "disabled"}},
             )
-            response = client.chat.completions.create(
-                model="deepseek-chat",
-                messages=[
-                    {"role": "system", "content": 'CRITICAL: 严格遵守红线规则——禁止编造任何数据（星数、URL、命令）。输入中没有的信息写「数据暂缺」或「详见仓库 README」。链接必须从输入「链接:」行原样复制。'},
-                    {"role": "user", "content": prompt},
-                ],
-                temperature=0.1,
-                stream=False,
-            )
-            print("  [LLM] DeepSeek 调用成功!")
-            return response.choices[0].message.content
+            print(f"  [LLM] DeepSeek 调用成功，共 {len(text)} 字符")
+            return text
         except Exception as e:
-            errors.append(f"[DeepSeek] {e}")
+            errors.append(f"[DeepSeek/{DEEPSEEK_MODEL}] {e}")
             print(f"  [LLM] DeepSeek 失败: {e}")
+    else:
+        errors.append("[DeepSeek] 未配置 DEEPSEEK_API_KEY")
+
+    # 备用模型：魔搭社区推理 API
+    if MODELSCOPE_API_KEY:
+        print(f"  [LLM] 尝试魔搭 ModelScope ({MODELSCOPE_MODEL})...")
+        try:
+            text = _call_openai_compatible(
+                "魔搭 ModelScope",
+                MODELSCOPE_API_KEY,
+                MODELSCOPE_BASE_URL,
+                MODELSCOPE_MODEL,
+                prompt,
+                # Qwen3.8 官方给出的非思考模式采样参数。
+                temperature=0.7,
+                top_p=0.8,
+                presence_penalty=1.5,
+                extra_body={
+                    "top_k": 20,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                },
+            )
+            print(f"  [LLM] 魔搭调用成功，共 {len(text)} 字符")
+            return text
+        except Exception as e:
+            errors.append(f"[魔搭/{MODELSCOPE_MODEL}] {e}")
+            print(f"  [LLM] 魔搭失败: {e}")
+    else:
+        errors.append("[魔搭] 未配置 MODELSCOPE_API_KEY")
+
+    # 第三备用：NVIDIA Build 免费原型端点
+    if NVIDIA_API_KEY:
+        print(f"  [LLM] 尝试 NVIDIA ({NVIDIA_MODEL})...")
+        try:
+            text = _call_openai_compatible(
+                "NVIDIA",
+                NVIDIA_API_KEY,
+                NVIDIA_BASE_URL,
+                NVIDIA_MODEL,
+                prompt,
+                # NVIDIA 官方推荐采样参数；低推理强度可显著降低兜底延迟。
+                temperature=0.6,
+                top_p=0.7,
+                extra_body={"reasoning_effort": "low"},
+            )
+            print(f"  [LLM] NVIDIA 调用成功，共 {len(text)} 字符")
+            return text
+        except Exception as e:
+            errors.append(f"[NVIDIA/{NVIDIA_MODEL}] {e}")
+            print(f"  [LLM] NVIDIA 失败: {e}")
+    else:
+        errors.append("[NVIDIA] 未配置 NVIDIA_API_KEY")
 
     # 全部失败
     error_report = "所有 LLM 模型均不可用:\n"
     for err in errors:
         error_report += f"  - {err}\n"
-    error_report += "\n请检查 API Key 配置。"
+    error_report += "\n请检查 API Key、账户额度、模型权限和服务状态。"
     return error_report
 
 
@@ -763,3 +852,4 @@ if __name__ == "__main__":
     else:
         today = datetime.now().strftime("%Y-%m-%d")
         send_email(f"AI周报生成出错 ({today})", report, is_html=False)
+        raise SystemExit(1)
