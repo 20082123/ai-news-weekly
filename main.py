@@ -5,6 +5,7 @@ import time
 from datetime import datetime, timedelta
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
+from pathlib import Path
 
 import markdown2
 import requests
@@ -823,6 +824,24 @@ def send_email(subject, body, is_html=True):
         print(f"  -> 邮件发送失败: {e}")
 
 
+def save_report(report, week_info):
+    """把周报原文存进 reports/，供视频流水线读取；失败不影响发邮件"""
+    folder = Path(__file__).resolve().parent / "reports"
+    folder.mkdir(exist_ok=True)
+    start, end = week_info["date_range"].split("-")
+    path = folder / f"{week_info['year']}-第{week_info['week_num']}周_{start.replace('/', '')}-{end.replace('/', '')}.md"
+    # 头部三行固定信息：周期、期数、生成日期
+    body = (
+        f"<!-- 周期: {week_info['date_range']} -->\n"
+        f"<!-- 期数: {week_info['year']}-第{week_info['week_num']}周 -->\n"
+        f"<!-- 生成: {week_info['today']} -->\n\n"
+        f"{report.strip()}\n"
+    )
+    path.write_text(body, encoding="utf-8")
+    print(f"  -> 周报已存档: {path.name}")
+    return path
+
+
 # ================= 主入口 =================
 
 if __name__ == "__main__":
@@ -845,6 +864,10 @@ if __name__ == "__main__":
     # Step 3: 发送邮件
     if report and not report.startswith("所有 LLM"):
         week_info = get_week_info()
+        try:
+            save_report(report, week_info)
+        except Exception as e:
+            print(f"  -> 周报存档失败（不影响发邮件）: {e}")
         report_html = markdown_to_email_html(report)
         email_html = build_email_html(report_html, week_info)
         subject = f"AI 周报 · {week_info['year']}-第{week_info['week_num']}周 | {week_info['date_range']}"

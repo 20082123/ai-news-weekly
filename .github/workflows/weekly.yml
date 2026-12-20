@@ -6,7 +6,7 @@ on:
   workflow_dispatch:    # 允许手动按钮触发
 
 permissions:
-  contents: read
+  contents: write  # 周报原文要提交回仓库的 reports/
 
 jobs:
   build-and-send:
@@ -36,3 +36,15 @@ jobs:
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
           TEST_MODE: "False" # 在服务器上强制关闭测试模式，使用真实搜索
         run: python main.py
+
+      - name: Save report to repository
+        run: |
+          if git status --porcelain reports/ | grep -q .; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add reports/
+            git commit -m "周报存档 $(date +%Y-%m-%d)"
+            git push
+          else
+            echo "没有新的周报文件"
+          fi
