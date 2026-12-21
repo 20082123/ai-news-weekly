@@ -2,7 +2,7 @@ import os
 import re
 import smtplib
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from pathlib import Path
@@ -65,8 +65,9 @@ AI_KEYWORDS = [
 # ================= 日期工具 =================
 
 def get_week_info():
-    """获取上周年份、ISO周数、日期范围（周一发送上周的新闻）"""
-    now = datetime.now()
+    """获取上周年份、ISO周数、日期范围（周一发送上周的新闻）。
+    按北京时间算：GitHub 的机器是 UTC，不加 8 小时会在周一凌晨算错周。"""
+    now = datetime.now(timezone(timedelta(hours=8)))
 
     # 获取上周的日期范围
     # 先计算本周一，然后减去7天得到上周一
